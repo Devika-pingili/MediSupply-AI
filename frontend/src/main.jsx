@@ -4,7 +4,7 @@ import { createRoot } from 'react-dom/client';
 import {
   Activity, Package, AlertTriangle, Truck, ClipboardList,
   FlaskConical, Brain, RefreshCw, Download, Search, Menu,
-  ShieldCheck, ArrowRightLeft
+  ShieldCheck, ArrowRightLeft, X
 } from 'lucide-react';
 import {
   BarChart, Bar, XAxis, YAxis, Tooltip,
@@ -28,6 +28,7 @@ function App() {
   const [busy, setBusy] = useState(false);
   const [role, setRole] = useState('ADMIN');
   const [msg, setMsg] = useState('');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [transferForm, setTransferForm] = useState({
     batch_id: '',
@@ -171,15 +172,30 @@ function App() {
       ? 'gold'
       : 'green';
 
+  function navigateTo(n) {
+    setPage(n);
+    setMobileMenuOpen(false);
+  }
+
   return (
     <div className="shell">
-      <aside>
+      <aside className={mobileMenuOpen ? 'mobile-open' : ''}>
         <div className="brand">
           <div className="logo">＋</div>
           <div>
             <b>MediSupply <i>AI</i></b>
             <small>Predict. Prevent. Redistribute.</small>
           </div>
+
+          <button
+            type="button"
+            className="mobile-menu-toggle"
+            onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
+            aria-label={mobileMenuOpen ? 'Close navigation' : 'Open navigation'}
+            aria-expanded={mobileMenuOpen}
+          >
+            {mobileMenuOpen ? <X size={23} /> : <Menu size={23} />}
+          </button>
         </div>
 
         <div className="navlabel">WORKSPACE</div>
@@ -188,7 +204,7 @@ function App() {
           <button
             key={n}
             className={'nav ' + (page === n ? 'active' : '')}
-            onClick={() => setPage(n)}
+            onClick={() => navigateTo(n)}
           >
             <I size={17} />
             {n}
@@ -394,17 +410,17 @@ function App() {
                   required
                   value={transferForm.batch_id}
                   onChange={e => {
-                  const selected = batches.find(
-                    b => b.id === Number(e.target.value)
-                );
-                setTransferForm({
-                    ...transferForm,
-                    batch_id: e.target.value,
-                    donor_id: selected
-                      ? String(selected.facility_id)
-                      : ''
+                    const selected = batches.find(
+                      b => b.id === Number(e.target.value)
+                    );
+                    setTransferForm({
+                      ...transferForm,
+                      batch_id: e.target.value,
+                      donor_id: selected
+                        ? String(selected.facility_id)
+                        : ''
                     });
-                }}
+                  }}
                 >
                   <option value="">Choose a batch</option>
                   {batches
@@ -863,7 +879,7 @@ function Forecasting({ req, facilities }) {
   return (
     <div className="stack">
       <section className="panel">
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px' }}>
+        <div className="forecast-head">
           <div>
             <h3>Deterministic Inventory Forecasting (7 / 14 / 30 Days)</h3>
             <p className="muted">
@@ -887,7 +903,7 @@ function Forecasting({ req, facilities }) {
 
       <section className="panel">
         <h3>Top at-risk projected stock levels</h3>
-        <div style={{ width: '100%', height: 280 }}>
+        <div className="chart-container">
           <ResponsiveContainer>
             <BarChart data={chartData}>
               <XAxis dataKey="name" />
@@ -904,7 +920,7 @@ function Forecasting({ req, facilities }) {
 
       <section className="panel">
         <h3>Stockout timeline &amp; projections</h3>
-        <div style={{ overflowX: 'auto' }}>
+        <div className="tablewrap">
           <table>
             <thead>
               <tr>
