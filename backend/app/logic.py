@@ -4,10 +4,30 @@ from sqlalchemy.orm import Session
 from . import models
 
 
+ACTIVE_TRANSFER_STATUSES = (
+    "PENDING",
+    "APPROVED",
+    "DISPATCHED",
+    "IN_TRANSIT",
+)
+
+
+def usable_batch_quantity(batch, today=None):
+    """Return inventory that is currently available for safe use or transfer."""
+    today = today or date.today()
+    if (
+        getattr(batch, "status", "AVAILABLE") != "AVAILABLE"
+        or batch.expiry_date is None
+        or batch.expiry_date < today
+    ):
+        return 0
+    return max(0, batch.quantity or 0)
+
+
 def stock_metrics(batch, today=None):
     today = today or date.today()
 
-    quantity = max(0, batch.quantity or 0)
+    quantity = usable_batch_quantity(batch, today)
     consumption = max(0, batch.daily_consumption or 0)
     safety = max(0, batch.safety_stock or 0)
     lead_days = max(0, batch.lead_days or 0)
@@ -92,16 +112,27 @@ def redistribution_opportunities(db: Session, today=None, transit_days=2):
     today = today or date.today()
     cutoff = today + timedelta(days=max(0, int(transit_days)))
 
-    batches = (
-        db.query(models.Batch)
-        .filter(models.Batch.status == "AVAILABLE")
-        .all()
-    )
+    batches = db.query(models.Batch).all()
+    batches_by_medicine = {}
+    for batch in batches:
+        batches_by_medicine.setdefault(batch.medicine_id, []).append(batch)
+    active_inbound = {}
+    active_pairs = set()
+    pending_outbound = {}
+    for transfer in db.query(models.Transfer).filter(
+        models.Transfer.status.in_(ACTIVE_TRANSFER_STATUSES)
+    ).all():
+        key = (transfer.medicine_id, transfer.recipient_id)
+        active_inbound[key] = active_inbound.get(key, 0) + transfer.quantity
+        active_pairs.add((transfer.batch_id, transfer.recipient_id))
+        if transfer.status == "PENDING":
+            pending_outbound[transfer.batch_id] = (
+                pending_outbound.get(transfer.batch_id, 0) + transfer.quantity
+            )
 
     result = []
 
-    for med_id in sorted({b.medicine_id for b in batches}):
-        group = [b for b in batches if b.medicine_id == med_id]
+    for med_id, group in sorted(batches_by_medicine.items()):
 
         facilities = {}
 
@@ -111,7 +142,7 @@ def redistribution_opportunities(db: Session, today=None, transit_days=2):
                 fid, {"stock": 0, "required": 0}
             )
 
-            quantity = max(0, batch.quantity or 0)
+            quantity = usable_batch_quantity(batch, today)
             safety = max(0, batch.safety_stock or 0)
             consumption = max(0, batch.daily_consumption or 0)
 
@@ -119,7 +150,14 @@ def redistribution_opportunities(db: Session, today=None, transit_days=2):
             data["required"] += safety + consumption * 7
 
         needs = {
-            fid: max(0, int(data["required"] - data["stock"]))
+            fid: max(
+                0,
+                int(
+                    data["required"]
+                    - data["stock"]
+                    - active_inbound.get((med_id, fid), 0)
+                ),
+            )
             for fid, data in facilities.items()
         }
 
@@ -129,12 +167,18 @@ def redistribution_opportunities(db: Session, today=None, transit_days=2):
             if batch.expiry_date is None or batch.expiry_date <= cutoff:
                 continue
 
-            quantity = max(0, batch.quantity or 0)
+            quantity = usable_batch_quantity(batch, today)
             safety = max(0, batch.safety_stock or 0)
             consumption = max(0, batch.daily_consumption or 0)
 
             surplus = max(
-                0, int(quantity - safety - consumption * 2)
+                0,
+                int(
+                    quantity
+                    - safety
+                    - consumption * 2
+                    - pending_outbound.get(batch.id, 0)
+                ),
             )
 
             if surplus:
@@ -156,6 +200,8 @@ def redistribution_opportunities(db: Session, today=None, transit_days=2):
                 for item in pool:
                     if needs[recipient_id] <= 0:
                         break
+                    if (item["batch"].id, recipient_id) in active_pairs:
+                        continue
 
                     quantity = min(
                         item["remaining"],
@@ -205,41 +251,59 @@ def smart_redistribution_plan(
     expiry_buffer_days = max(0, int(expiry_buffer_days))
     cutoff = today + timedelta(days=transit_days + expiry_buffer_days)
 
-    batches = (
-        db.query(models.Batch)
-        .filter(models.Batch.status == "AVAILABLE", models.Batch.quantity > 0)
-        .all()
-    )
-    active_transfers = {
-        (t.batch_id, t.recipient_id)
-        for t in db.query(models.Transfer)
-        .filter(models.Transfer.status.in_(["PENDING", "APPROVED", "DISPATCHED", "IN_TRANSIT"]))
-        .all()
-    }
+    batches = db.query(models.Batch).all()
+    batches_by_medicine = {}
+    for batch in batches:
+        batches_by_medicine.setdefault(batch.medicine_id, []).append(batch)
+    active_transfers = set()
+    active_inbound = {}
+    pending_outbound = {}
+    for transfer in db.query(models.Transfer).filter(
+        models.Transfer.status.in_(ACTIVE_TRANSFER_STATUSES)
+    ).all():
+        active_transfers.add((transfer.batch_id, transfer.recipient_id))
+        key = (transfer.medicine_id, transfer.recipient_id)
+        active_inbound[key] = active_inbound.get(key, 0) + transfer.quantity
+        if transfer.status == "PENDING":
+            pending_outbound[transfer.batch_id] = (
+                pending_outbound.get(transfer.batch_id, 0) + transfer.quantity
+            )
 
     facilities_map = {f.id: f.name for f in db.query(models.Facility).all()}
     medicines_map = {m.id: m.name for m in db.query(models.Medicine).all()}
 
     plan = []
-    for med_id in sorted({b.medicine_id for b in batches}):
-        group = [b for b in batches if b.medicine_id == med_id]
+    for med_id, group in sorted(batches_by_medicine.items()):
         needs = {}
         for b in group:
             fid = b.facility_id
-            qty = max(0, b.quantity or 0)
+            qty = usable_batch_quantity(b, today)
             safety = max(0, b.safety_stock or 0)
             cons = max(0, b.daily_consumption or 0)
             batch_need = max(0, int(safety + cons * (transit_days + 7) - qty))
             needs[fid] = needs.get(fid, 0) + batch_need
+        for fid in needs:
+            needs[fid] = max(
+                0,
+                needs[fid] - active_inbound.get((med_id, fid), 0),
+            )
 
         donors = {}
         for b in group:
             if b.expiry_date is None or b.expiry_date <= cutoff:
                 continue
-            qty = max(0, b.quantity or 0)
+            qty = usable_batch_quantity(b, today)
             safety = max(0, b.safety_stock or 0)
             cons = max(0, b.daily_consumption or 0)
-            surplus = max(0, int(qty - safety - cons * transit_days))
+            surplus = max(
+                0,
+                int(
+                    qty
+                    - safety
+                    - cons * transit_days
+                    - pending_outbound.get(b.id, 0)
+                ),
+            )
             if surplus > 0:
                 donors.setdefault(b.facility_id, []).append({"batch": b, "remaining": surplus})
 
@@ -281,7 +345,7 @@ def smart_redistribution_plan(
 def inventory_forecast(db: Session, facility_id: int | None = None, today=None):
     """Deterministic 7, 14, and 30-day stock projections without modifying stored inventory."""
     today = today or date.today()
-    q = db.query(models.Batch).filter(models.Batch.status == "AVAILABLE")
+    q = db.query(models.Batch)
     if facility_id is not None:
         q = q.filter(models.Batch.facility_id == facility_id)
     batches = q.all()
@@ -291,7 +355,7 @@ def inventory_forecast(db: Session, facility_id: int | None = None, today=None):
 
     forecasts = []
     for b in batches:
-        qty = max(0, b.quantity or 0)
+        qty = usable_batch_quantity(b, today)
         cons = max(0.0, float(b.daily_consumption or 0))
         safety = max(0, b.safety_stock or 0)
         days_rem = round(qty / cons, 1) if cons > 0 else None
@@ -328,7 +392,7 @@ def inventory_forecast(db: Session, facility_id: int | None = None, today=None):
 def smart_procurement_plan(db: Session, today=None):
     """Deterministic, explainable procurement prioritization aggregated per (facility, medicine)."""
     today = today or date.today()
-    batches = db.query(models.Batch).filter(models.Batch.status == "AVAILABLE").all()
+    batches = db.query(models.Batch).all()
     facilities_map = {f.id: f.name for f in db.query(models.Facility).all()}
     medicines_map = {m.id: m.name for m in db.query(models.Medicine).all()}
 
@@ -336,6 +400,12 @@ def smart_procurement_plan(db: Session, today=None):
     for r in smart_redistribution_plan(db, today=today):
         key = (r["medicine_id"], r["recipient_id"])
         redist_by_med_rec[key] = redist_by_med_rec.get(key, 0) + r["suggested_quantity"]
+    active_inbound = {}
+    for transfer in db.query(models.Transfer).filter(
+        models.Transfer.status.in_(ACTIVE_TRANSFER_STATUSES)
+    ).all():
+        key = (transfer.medicine_id, transfer.recipient_id)
+        active_inbound[key] = active_inbound.get(key, 0) + transfer.quantity
 
     grouped = {}
     for b in batches:
@@ -347,8 +417,11 @@ def smart_procurement_plan(db: Session, today=None):
             "lead": 0,
             "expiring_soon": 0,
             "expired_excluded": 0,
+            "undated_excluded": 0,
+            "unavailable_excluded": 0,
         })
-        qty = max(0, b.quantity or 0)
+        raw_qty = max(0, b.quantity or 0)
+        qty = usable_batch_quantity(b, today)
         cons = max(0.0, float(b.daily_consumption or 0))
         safety = max(0, b.safety_stock or 0)
         lead = max(0, b.lead_days or 7)
@@ -358,8 +431,14 @@ def smart_procurement_plan(db: Session, today=None):
         g["cons"] += cons
         g["lead"] = max(g["lead"], lead)
 
-        if days_to_exp is not None and days_to_exp < 0:
-            g["expired_excluded"] += qty
+        if days_to_exp is None:
+            g["undated_excluded"] += raw_qty
+            continue
+        if days_to_exp < 0:
+            g["expired_excluded"] += raw_qty
+            continue
+        if b.status != "AVAILABLE":
+            g["unavailable_excluded"] += raw_qty
             continue
 
         horizon = lead + 14
@@ -379,7 +458,11 @@ def smart_procurement_plan(db: Session, today=None):
         target_stock = safety + cons * (lead + 14)
         gross_order = max(0, int(round(target_stock - qty)))
         redist_avail = redist_by_med_rec.get((mid, fid), 0)
-        recommended_order = max(0, gross_order - redist_avail)
+        inbound_reserved = active_inbound.get((mid, fid), 0)
+        recommended_order = max(
+            0,
+            gross_order - redist_avail - inbound_reserved,
+        )
         if recommended_order <= 0:
             continue
 
@@ -404,10 +487,20 @@ def smart_procurement_plan(db: Session, today=None):
             reasons.append(f"{days_rem}d cover vs {lead}d supplier lead time")
         if g["expired_excluded"] > 0:
             reasons.append(f"Excluded {g['expired_excluded']} expired units")
+        if g["undated_excluded"] > 0:
+            reasons.append(
+                f"Excluded {g['undated_excluded']} units without an expiry date"
+            )
+        if g["unavailable_excluded"] > 0:
+            reasons.append(
+                f"Excluded {g['unavailable_excluded']} unavailable units"
+            )
         if g["expiring_soon"] > 0:
             reasons.append(f"{g['expiring_soon']} units expire before horizon")
         if redist_avail > 0:
             reasons.append(f"Deducted {redist_avail} units available via redistribution")
+        if inbound_reserved > 0:
+            reasons.append(f"Deducted {inbound_reserved} units reserved inbound")
 
         items.append({
             "medicine_id": mid,
@@ -421,6 +514,7 @@ def smart_procurement_plan(db: Session, today=None):
             "days_remaining": days_rem if days_rem < 9999 else None,
             "gross_order": gross_order,
             "redistribution_available": redist_avail,
+            "inbound_reserved": inbound_reserved,
             "recommended_order": recommended_order,
             "urgency": urgency,
             "priority_score": round(score, 1),

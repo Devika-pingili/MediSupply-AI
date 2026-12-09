@@ -37,7 +37,7 @@ MediSupply AI centralizes batch-level inventory tracking, deterministic risk sco
 - **Testing**: Pytest
 
 ## 7. System Architecture
-- **Frontend (`frontend/src/main.jsx`)**: Single-page React application communicating with FastAPI over REST (`/api/*`) using demo role headers (`X-Role`, `X-User`).
+- **Frontend (`frontend/src/main.jsx`)**: Single-page React application communicating with FastAPI over REST (`/api/*`) using demo role headers (`X-Demo-Role`, `X-Demo-User`).
 - **Backend (`backend/app/main.py`)**: FastAPI application with SQLAlchemy ORM (`models.py`), deterministic supply-chain logic (`logic.py`), and SQLite persistence (`database/__init__.py`).
 
 ## 8. Backend Setup
@@ -77,11 +77,13 @@ cd backend
 
 ## 13. Demo Instructions
 1. Start the backend on `http://localhost:8000` and frontend on `http://localhost:5173`.
-2. Use the role switcher in the UI (`ADMIN`, `FACILITY_MANAGER`, `INVENTORY_OFFICER`) to test transfer creation and approval.
+2. Use the role switcher in the UI (`ADMIN`, `FACILITY_MANAGER`, `PROCUREMENT_OFFICER`, `INVENTORY_OFFICER`) to test role-specific demo workflows.
 3. Visit **Intelligence** / **Redistribution** to convert a smart recommendation into a transfer, and **Forecasting** to inspect 7/14/30-day projections.
 
 ## 14. Known Limitations
 - Uses synthetic demonstration data and demo role headers (not production authentication).
+- Only available, positive-quantity batches with a non-expired expiry date contribute to usable stock. Zero-stock batches remain visible as stockout and redistribution need signals; expired and undated quantities are excluded from usable inventory.
+- Transfer reservation uses ordered facility-row locks on databases that support `SELECT ... FOR UPDATE` (including PostgreSQL). SQLite ignores these row locks, so SQLite tests do not establish concurrent reservation safety.
 - Cold-chain readings are simulated (`simulated=True`), not live IoT sensor feeds.
 - Forecasts and procurement recommendations are deterministic operational estimates, not clinical decisions.
 

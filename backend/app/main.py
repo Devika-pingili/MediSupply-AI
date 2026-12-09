@@ -3,10 +3,12 @@ from datetime import date, timedelta, datetime
 import io
 import os
 import math
+import re
 
 from fastapi import FastAPI, Depends, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
 from .database import Base, engine, get_db
@@ -15,7 +17,10 @@ from .logic import (
     stock_metrics,
     expiry_metrics,
     redistribution_opportunities,
-    audit
+    smart_procurement_plan,
+    audit,
+    ACTIVE_TRANSFER_STATUSES,
+    usable_batch_quantity,
 )
 from .seed import seed
 from .security import current_actor, require
@@ -28,22 +33,81 @@ app = FastAPI(
 )
 
 
-FRONTEND_ORIGINS = os.getenv(
-    "FRONTEND_ORIGINS",
-    "http://localhost:5173,http://127.0.0.1:5173"
+def parse_frontend_origins(value: str) -> list[str]:
+    origins = [origin.strip() for origin in value.split(",") if origin.strip()]
+    if "*" in origins:
+        raise ValueError(
+            "FRONTEND_ORIGINS must contain explicit origins "
+            "when credentials are enabled"
+        )
+    return origins
+
+
+FRONTEND_ORIGINS = parse_frontend_origins(
+    os.getenv(
+        "FRONTEND_ORIGINS",
+        "http://localhost:5173,http://127.0.0.1:5173"
+    )
 )
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        origin.strip()
-        for origin in FRONTEND_ORIGINS.split(",")
-        if origin.strip()
-    ],
+    allow_origins=FRONTEND_ORIGINS,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "X-Demo-User", "X-Demo-Role"]
 )
+
+
+def strict_integer(value, field_name: str) -> int:
+    if isinstance(value, bool) or value is None:
+        raise HTTPException(400, f"{field_name} must be an integer")
+    if isinstance(value, int):
+        return value
+    if (
+        isinstance(value, float)
+        and math.isfinite(value)
+        and value.is_integer()
+    ):
+        return int(value)
+    if isinstance(value, str):
+        stripped = value.strip()
+        digits = stripped[1:] if stripped[:1] in ("+", "-") else stripped
+        if digits and digits.isdigit():
+            return int(stripped)
+    raise HTTPException(400, f"{field_name} must be an integer")
+
+
+def finite_number(value, field_name: str) -> float:
+    if isinstance(value, bool) or value is None:
+        raise HTTPException(400, f"{field_name} must be a finite number")
+    try:
+        number = float(value)
+    except (OverflowError, TypeError, ValueError):
+        raise HTTPException(400, f"{field_name} must be a finite number")
+    if not math.isfinite(number):
+        raise HTTPException(400, f"{field_name} must be a finite number")
+    return number
+
+
+def strict_boolean(value, field_name: str) -> bool:
+    if not isinstance(value, bool):
+        raise HTTPException(400, f"{field_name} must be a boolean")
+    return value
+
+
+def lock_facilities(
+    db: Session,
+    facility_ids: tuple[int, ...],
+) -> list[models.Facility]:
+    ordered_ids = sorted(set(facility_ids))
+    return (
+        db.query(models.Facility)
+        .filter(models.Facility.id.in_(ordered_ids))
+        .order_by(models.Facility.id)
+        .with_for_update()
+        .all()
+    )
 
 
 # --------------------------------------------------
@@ -112,7 +176,7 @@ def medicines(db: Session = Depends(get_db)):
 # BATCH SERIALIZATION
 # --------------------------------------------------
 
-def batch_dict(b):
+def batch_dict(b, stock=None, expiry=None):
     return {
         "id": b.id,
         "medicine_id": b.medicine_id,
@@ -123,13 +187,13 @@ def batch_dict(b):
         "quantity": b.quantity,
         "safety_stock": b.safety_stock,
         "daily_consumption": b.daily_consumption,
-        "expiry_date": b.expiry_date.isoformat(),
+        "expiry_date": b.expiry_date.isoformat() if b.expiry_date else None,
         "supplier": b.supplier,
         "lead_days": b.lead_days,
         "status": b.status,
         "temperature_sensitive": b.temperature_sensitive,
-        "stock": stock_metrics(b),
-        "expiry": expiry_metrics(b)
+        "stock": stock if stock is not None else stock_metrics(b),
+        "expiry": expiry if expiry is not None else expiry_metrics(b)
     }
 
 
@@ -143,7 +207,10 @@ def batches(
     search: str = "",
     db: Session = Depends(get_db)
 ):
-    q = db.query(models.Batch)
+    q = db.query(models.Batch).options(
+        joinedload(models.Batch.medicine),
+        joinedload(models.Batch.facility),
+    )
 
     if facility_id is not None:
         q = q.filter_by(facility_id=facility_id)
@@ -176,15 +243,21 @@ def create_batch(
     )
 
     try:
-        medicine_id = int(payload["medicine_id"])
-        facility_id = int(payload["facility_id"])
-
-        quantity = int(payload["quantity"])
-        safety_stock = int(payload.get("safety_stock", 0))
-        daily_consumption = float(
-            payload.get("daily_consumption", 1)
+        medicine_id = strict_integer(payload.get("medicine_id"), "medicine_id")
+        facility_id = strict_integer(payload.get("facility_id"), "facility_id")
+        quantity = strict_integer(payload.get("quantity"), "quantity")
+        safety_stock = strict_integer(
+            payload.get("safety_stock", 0),
+            "safety_stock",
         )
-        lead_days = int(payload.get("lead_days", 7))
+        daily_consumption = finite_number(
+            payload.get("daily_consumption", 1),
+            "daily_consumption",
+        )
+        lead_days = strict_integer(
+            payload.get("lead_days", 7),
+            "lead_days",
+        )
 
         if not db.get(models.Medicine, medicine_id):
             raise HTTPException(400, "Invalid medicine ID")
@@ -213,8 +286,8 @@ def create_batch(
             )
 
         if temp_min is not None:
-            temp_min = float(temp_min)
-            temp_max = float(temp_max)
+            temp_min = finite_number(temp_min, "temp_min")
+            temp_max = finite_number(temp_max, "temp_max")
 
             if temp_min >= temp_max:
                 raise HTTPException(
@@ -222,19 +295,28 @@ def create_batch(
                     "Minimum temperature must be below maximum temperature"
                 )
 
+        batch_number = payload.get("batch_number")
+        if not isinstance(batch_number, str):
+            raise HTTPException(400, "batch_number must be a string")
+        expiry_value = payload.get("expiry_date")
+        if not isinstance(expiry_value, str):
+            raise HTTPException(400, "expiry_date must be an ISO date")
+        temperature_sensitive = strict_boolean(
+            payload.get("temperature_sensitive", False),
+            "temperature_sensitive",
+        )
+
         b = models.Batch(
             medicine_id=medicine_id,
             facility_id=facility_id,
-            batch_number=str(payload["batch_number"]).strip(),
+            batch_number=batch_number.strip(),
             quantity=quantity,
             safety_stock=safety_stock,
             daily_consumption=daily_consumption,
-            expiry_date=date.fromisoformat(payload["expiry_date"]),
+            expiry_date=date.fromisoformat(expiry_value),
             supplier=payload.get("supplier", "Unknown"),
             lead_days=lead_days,
-            temperature_sensitive=bool(
-                payload.get("temperature_sensitive", False)
-            ),
+            temperature_sensitive=temperature_sensitive,
             temp_min=temp_min,
             temp_max=temp_max
         )
@@ -274,12 +356,18 @@ def create_batch(
         db.rollback()
         raise
 
-    except Exception as e:
+    except (KeyError, ValueError, TypeError) as e:
         db.rollback()
-
         raise HTTPException(
             400,
-            f"Invalid batch data or duplicate batch number: {e}"
+            f"Invalid batch data: {e}",
+        ) from e
+
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            400,
+            "Batch number already exists or referenced data is invalid",
         )
 
 
@@ -299,8 +387,9 @@ def batch_qr(
     if not b:
         raise HTTPException(404, "Batch not found")
 
+    batch_number = b.batch_number or f"batch-{b.id}"
     img = qrcode.make(
-        f"MEDISUPPLY:BATCH:{b.batch_number}"
+        f"MEDISUPPLY:BATCH:{batch_number}"
     )
 
     buf = io.BytesIO()
@@ -311,8 +400,11 @@ def batch_qr(
         buf,
         media_type="image/png",
         headers={
-            "Content-Disposition":
-                f"inline; filename={b.batch_number}-qr.png"
+            "Content-Disposition": (
+                "inline; filename=\""
+                + re.sub(r"[^A-Za-z0-9._-]", "_", batch_number)
+                + "-qr.png\""
+            )
         }
     )
 
@@ -393,12 +485,20 @@ def scan_history(db: Session = Depends(get_db)):
         .limit(200)
         .all()
     )
+    batch_ids = {scan.batch_id for scan in scans}
+    batches_by_id = {}
+    if batch_ids:
+        batches_by_id = {
+            batch.id: batch
+            for batch in db.query(models.Batch)
+            .filter(models.Batch.id.in_(batch_ids))
+            .all()
+        }
 
     result = []
 
     for s in scans:
-        b = db.get(models.Batch, s.batch_id)
-
+        b = batches_by_id.get(s.batch_id)
         if not b:
             continue
 
@@ -432,14 +532,14 @@ def dashboard(db: Session = Depends(get_db)):
     )
 
     near = sum(
-        expiry_metrics(b)["days_to_expiry"] <= 30
-        for b in bs
+        days is not None and 0 <= days <= 30
+        for days in (expiry_metrics(b)["days_to_expiry"] for b in bs)
     )
 
     return {
         "facilities": db.query(models.Facility).count(),
         "medicines": db.query(models.Medicine).count(),
-        "total_units": sum(b.quantity for b in bs),
+        "total_units": sum(usable_batch_quantity(b) for b in bs),
         "critical_batches": critical,
         "near_expiry_batches": near,
         "pending_transfers": (
@@ -461,32 +561,31 @@ def dashboard(db: Session = Depends(get_db)):
 
 @app.get("/api/intelligence")
 def intelligence(db: Session = Depends(get_db)):
-    bs = db.query(models.Batch).all()
-
-    stock = [
-        {**batch_dict(b), "type": "stockout"}
-        for b in bs
-        if stock_metrics(b)["risk"] in ("CRITICAL", "HIGH")
-    ]
-
-    expiry = [
-        {**batch_dict(b), "type": "expiry"}
-        for b in bs
-        if expiry_metrics(b)["risk"] in (
-            "EXPIRED",
-            "CRITICAL",
-            "HIGH"
+    bs = (
+        db.query(models.Batch)
+        .options(
+            joinedload(models.Batch.medicine),
+            joinedload(models.Batch.facility),
         )
-    ]
+        .all()
+    )
 
-    procurement = [
-        {
-            **batch_dict(b),
-            "recommended_order": stock_metrics(b)["reorder_quantity"]
-        }
-        for b in bs
-        if stock_metrics(b)["reorder_quantity"] > 0
-    ]
+    stock = []
+    expiry = []
+    procurement = []
+    for batch in bs:
+        stock_data = stock_metrics(batch)
+        expiry_data = expiry_metrics(batch)
+        batch_data = batch_dict(batch, stock_data, expiry_data)
+        if stock_data["risk"] in ("CRITICAL", "HIGH"):
+            stock.append({**batch_data, "type": "stockout"})
+        if expiry_data["risk"] in ("EXPIRED", "CRITICAL", "HIGH"):
+            expiry.append({**batch_data, "type": "expiry"})
+        if stock_data["reorder_quantity"] > 0:
+            procurement.append({
+                **batch_data,
+                "recommended_order": stock_data["reorder_quantity"],
+            })
 
     return {
         "stockout_risks": stock,
@@ -564,32 +663,49 @@ def fefo(
 
 @app.get("/api/transfers")
 def transfers(db: Session = Depends(get_db)):
-    out = []
-
     all_transfers = (
         db.query(models.Transfer)
         .order_by(models.Transfer.created_at.desc())
         .all()
     )
+    if not all_transfers:
+        return []
 
-    for t in all_transfers:
-        medicine = db.get(models.Medicine, t.medicine_id)
-        donor = db.get(models.Facility, t.donor_id)
-        recipient = db.get(models.Facility, t.recipient_id)
+    medicine_ids = {transfer.medicine_id for transfer in all_transfers}
+    facility_ids = {
+        facility_id
+        for transfer in all_transfers
+        for facility_id in (transfer.donor_id, transfer.recipient_id)
+    }
+    transfer_ids = {transfer.id for transfer in all_transfers}
+    medicines_by_id = {
+        medicine.id: medicine.name
+        for medicine in db.query(models.Medicine)
+        .filter(models.Medicine.id.in_(medicine_ids))
+        .all()
+    }
+    facilities_by_id = {
+        facility.id: facility.name
+        for facility in db.query(models.Facility)
+        .filter(models.Facility.id.in_(facility_ids))
+        .all()
+    }
+    events_by_transfer = {}
+    for event in (
+        db.query(models.TransferEvent)
+        .filter(models.TransferEvent.transfer_id.in_(transfer_ids))
+        .order_by(models.TransferEvent.created_at.asc())
+        .all()
+    ):
+        events_by_transfer.setdefault(event.transfer_id, []).append(event)
 
-        events = (
-            db.query(models.TransferEvent)
-            .filter_by(transfer_id=t.id)
-            .order_by(models.TransferEvent.created_at.asc())
-            .all()
-        )
-
-        out.append({
+    return [
+        {
             "id": t.id,
-            "medicine": medicine.name if medicine else None,
+            "medicine": medicines_by_id.get(t.medicine_id),
             "batch_id": t.batch_id,
-            "donor": donor.name if donor else None,
-            "recipient": recipient.name if recipient else None,
+            "donor": facilities_by_id.get(t.donor_id),
+            "recipient": facilities_by_id.get(t.recipient_id),
             "quantity": t.quantity,
             "status": t.status,
             "eta": t.eta.isoformat() if t.eta else None,
@@ -600,11 +716,11 @@ def transfers(db: Session = Depends(get_db)):
                     "note": e.note,
                     "at": e.created_at.isoformat()
                 }
-                for e in events
+                for e in events_by_transfer.get(t.id, [])
             ]
-        })
-
-    return out
+        }
+        for t in all_transfers
+    ]
 
 
 # --------------------------------------------------
@@ -625,38 +741,56 @@ def create_transfer(
     )
 
     try:
-        b = db.get(models.Batch, int(p["batch_id"]))
+        batch_id = strict_integer(p.get("batch_id"), "batch_id")
+        qty = strict_integer(p.get("quantity"), "quantity")
+        recipient = strict_integer(p.get("recipient_id"), "recipient_id")
+        transit = strict_integer(p.get("transport_days", 2), "transport_days")
+        buffer = strict_integer(
+            p.get("expiry_buffer_days", 7),
+            "expiry_buffer_days",
+        )
 
-        qty = int(p["quantity"])
+        b = db.get(models.Batch, batch_id)
+        if not b:
+            raise HTTPException(400, "Valid batch and positive quantity required")
+
         donor_raw = p.get("donor_id")
-        donor = int(donor_raw) if donor_raw not in (None, "", 0) else (b.facility_id if b else 0)
-        recipient = int(p["recipient_id"])
+        donor_is_zero = (
+            not isinstance(donor_raw, bool)
+            and donor_raw == 0
+        )
+        donor = (
+            b.facility_id
+            if donor_raw is None or donor_raw == "" or donor_is_zero
+            else strict_integer(donor_raw, "donor_id")
+        )
 
-        transit = int(p.get("transport_days", 2))
-        buffer = int(p.get("expiry_buffer_days", 7))
-
-        if not b or qty <= 0:
+        if qty <= 0:
             raise HTTPException(
                 400,
                 "Valid batch and positive quantity required"
             )
 
+        locked_facilities = lock_facilities(db, (donor, recipient))
+        if len(locked_facilities) != len(set((donor, recipient))):
+            raise HTTPException(400, "Invalid donor or recipient facility")
+
+        # Lock the donor batch and recipient facility rows before computing
+        # stock and active reservations.
+        b = (
+            db.query(models.Batch)
+            .filter_by(id=batch_id)
+            .with_for_update()
+            .populate_existing()
+            .first()
+        )
+        if not b:
+            raise HTTPException(400, "Valid batch and positive quantity required")
+
         if b.expiry_date is None:
             raise HTTPException(
                 400,
                 "Batch has no expiry date"
-            )
-
-        if not db.get(models.Facility, donor):
-            raise HTTPException(
-                400,
-                "Invalid donor facility"
-            )
-
-        if not db.get(models.Facility, recipient):
-            raise HTTPException(
-                400,
-                "Invalid recipient facility"
             )
 
         if donor == recipient or b.facility_id != donor:
@@ -682,16 +816,42 @@ def create_transfer(
             b.expiry_date - date.today()
         ).days
 
-        if days_to_expiry <= transit + buffer:
+        if days_to_expiry < 0 or days_to_expiry <= transit + buffer:
             raise HTTPException(
                 400,
                 "Batch may expire before safe delivery"
             )
 
+        recipient_batches = (
+            db.query(models.Batch)
+            .filter_by(
+                medicine_id=b.medicine_id,
+                facility_id=recipient,
+            )
+            .order_by(models.Batch.id)
+            .with_for_update()
+            .all()
+        )
+
+        active_transfers = (
+            db.query(models.Transfer)
+            .filter(
+                models.Transfer.status == "PENDING",
+                models.Transfer.batch_id == b.id,
+            )
+            .all()
+        )
+        pending_outbound = sum(
+            transfer.quantity for transfer in active_transfers
+        )
+        donor_safety = max(0, b.safety_stock or 0)
+        donor_consumption = max(0, b.daily_consumption or 0)
+
         surplus = (
-            b.quantity
-            - b.safety_stock
-            - b.daily_consumption * transit
+            usable_batch_quantity(b)
+            - donor_safety
+            - donor_consumption * transit
+            - pending_outbound
         )
 
         if qty > surplus:
@@ -701,30 +861,27 @@ def create_transfer(
                 f"({max(0, int(surplus))})"
             )
 
-        recipient_batches = (
-            db.query(models.Batch)
-            .filter_by(
-                medicine_id=b.medicine_id,
-                facility_id=recipient,
-                status="AVAILABLE"
-            )
-            .all()
-        )
-
-        # Calculate shortage per batch independently.
-        # A surplus in one batch must not cancel another
-        # batch's shortage.
-        need = sum(
+        recipient_need = sum(
             max(
                 0,
                 int(
-                    x.safety_stock
-                    + x.daily_consumption * (transit + 7)
-                    - x.quantity
-                )
+                    max(0, batch.safety_stock or 0)
+                    + max(0, batch.daily_consumption or 0) * (transit + 7)
+                ) - usable_batch_quantity(batch)
             )
-            for x in recipient_batches
+            for batch in recipient_batches
         )
+        reserved_inbound = sum(
+            transfer.quantity
+            for transfer in db.query(models.Transfer)
+            .filter(
+                models.Transfer.status.in_(ACTIVE_TRANSFER_STATUSES),
+                models.Transfer.recipient_id == recipient,
+                models.Transfer.medicine_id == b.medicine_id,
+            )
+            .all()
+        )
+        need = max(0, recipient_need - reserved_inbound)
 
         if qty > need:
             raise HTTPException(
@@ -827,6 +984,23 @@ def transfer_action(
                 "Transfer not found"
             )
 
+        locked_facilities = lock_facilities(
+            db,
+            (t.donor_id, t.recipient_id),
+        )
+        if len(locked_facilities) != len(set((t.donor_id, t.recipient_id))):
+            raise HTTPException(409, "Transfer facility is unavailable")
+
+        t = (
+            db.query(models.Transfer)
+            .filter_by(id=tid)
+            .with_for_update()
+            .populate_existing()
+            .first()
+        )
+        if not t:
+            raise HTTPException(404, "Transfer not found")
+
         action = str(p.get("action", "")).upper()
 
         allowed = {
@@ -847,7 +1021,13 @@ def transfer_action(
                 "Invalid or repeated transfer transition"
             )
 
-        b = db.get(models.Batch, t.batch_id)
+        b = (
+            db.query(models.Batch)
+            .filter_by(id=t.batch_id)
+            .with_for_update()
+            .populate_existing()
+            .first()
+        )
 
         if not b:
             raise HTTPException(
@@ -862,10 +1042,21 @@ def transfer_action(
                 if t.eta else 0
             )
 
+            other_pending = sum(
+                transfer.quantity
+                for transfer in db.query(models.Transfer)
+                .filter(
+                    models.Transfer.id != t.id,
+                    models.Transfer.status == "PENDING",
+                    models.Transfer.batch_id == b.id,
+                )
+                .all()
+            )
             safe_surplus = (
-                b.quantity
-                - b.safety_stock
-                - b.daily_consumption * remaining_transit
+                usable_batch_quantity(b)
+                - max(0, b.safety_stock or 0)
+                - max(0, b.daily_consumption or 0) * remaining_transit
+                - other_pending
             )
 
             if (
@@ -1105,14 +1296,8 @@ def temperature(
     )
 
     try:
-        batch_id = int(p["batch_id"])
-        temp = float(p["temperature"])
-
-        if not math.isfinite(temp):
-            raise HTTPException(
-                400,
-                "Temperature must be a finite number"
-            )
+        batch_id = strict_integer(p.get("batch_id"), "batch_id")
+        temp = finite_number(p.get("temperature"), "temperature")
 
         b = db.get(models.Batch, batch_id)
 
@@ -1254,16 +1439,17 @@ def simulate(
     db: Session = Depends(get_db)
 ):
     try:
-        demand = float(
-            p.get("demand_change_pct", 0)
+        demand = finite_number(
+            p.get("demand_change_pct", 0),
+            "demand_change_pct",
         ) / 100
-
-        delay = int(
-            p.get("delay_days", 0)
+        delay = strict_integer(
+            p.get("delay_days", 0),
+            "delay_days",
         )
-
-        reduction = float(
-            p.get("stock_reduction_pct", 0)
+        reduction = finite_number(
+            p.get("stock_reduction_pct", 0),
+            "stock_reduction_pct",
         ) / 100
 
         if (
@@ -1482,6 +1668,17 @@ def report(
         + date.today().isoformat()
     )
 
+    batch_rows = []
+    if kind in {"inventory", "stockouts", "expiry"}:
+        batch_rows = (
+            db.query(models.Batch)
+            .options(
+                joinedload(models.Batch.medicine),
+                joinedload(models.Batch.facility),
+            )
+            .all()
+        )
+
     rows = []
 
     if kind == "inventory":
@@ -1489,48 +1686,47 @@ def report(
             (
                 f"{b.batch_number} | {b.medicine.name} | "
                 f"{b.facility.name} | Qty {b.quantity} | "
+                f"Usable {usable_batch_quantity(b)} | "
                 f"Exp {b.expiry_date}"
             )
-            for b in db.query(models.Batch).all()
+            for b in batch_rows
         ]
 
     elif kind == "stockouts":
-        rows = [
-            (
-                f"{b.batch_number} | {b.medicine.name} | "
-                f"{b.facility.name} | "
-                f"{stock_metrics(b)['risk']} | "
-                f"{stock_metrics(b)['days_remaining']} days"
-            )
-            for b in db.query(models.Batch).all()
-            if stock_metrics(b)["risk"] in (
-                "CRITICAL",
-                "HIGH",
-                "MEDIUM"
-            )
-        ]
+        for b in batch_rows:
+            metrics = stock_metrics(b)
+            if metrics["risk"] in ("CRITICAL", "HIGH", "MEDIUM"):
+                rows.append(
+                    f"{b.batch_number} | {b.medicine.name} | "
+                    f"{b.facility.name} | "
+                    f"{metrics['risk']} | "
+                    f"{metrics['days_remaining']} days"
+                )
 
     elif kind == "expiry":
-        rows = [
-            (
-                f"{b.batch_number} | {b.medicine.name} | "
-                f"{b.facility.name} | "
-                f"{expiry_metrics(b)['risk']} | "
-                f"{b.expiry_date}"
-            )
-            for b in db.query(models.Batch).all()
-            if expiry_metrics(b)["days_to_expiry"] <= 60
-        ]
+        for b in batch_rows:
+            metrics = expiry_metrics(b)
+            if (
+                metrics["days_to_expiry"] is None
+                or metrics["days_to_expiry"] <= 60
+            ):
+                expiry_label = (
+                    b.expiry_date.isoformat()
+                    if b.expiry_date
+                    else "UNKNOWN"
+                )
+                rows.append(
+                    f"{b.batch_number} | {b.medicine.name} | "
+                    f"{b.facility.name} | {metrics['risk']} | "
+                    f"{expiry_label}"
+                )
 
     elif kind == "procurement":
         rows = [
-            (
-                f"{b.batch_number} | {b.medicine.name} | "
-                f"{b.facility.name} | "
-                f"Order {stock_metrics(b)['reorder_quantity']}"
-            )
-            for b in db.query(models.Batch).all()
-            if stock_metrics(b)["reorder_quantity"] > 0
+            f"{item['medicine_name']} | {item['facility_name']} | "
+            f"Order {item['recommended_order']} | {item['urgency']} | "
+            f"{item['reason']}"
+            for item in smart_procurement_plan(db)
         ]
 
     elif kind == "transfers":

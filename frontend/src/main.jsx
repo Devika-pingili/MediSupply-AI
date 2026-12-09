@@ -1,22 +1,21 @@
 
-import React, { useEffect, useState } from 'react';
+import React, { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
   Activity, Package, AlertTriangle, Truck, ClipboardList,
   FlaskConical, Brain, RefreshCw, Download, Search, Menu,
   ShieldCheck, ArrowRightLeft, X
 } from 'lucide-react';
-import {
-  BarChart, Bar, XAxis, YAxis, Tooltip,
-  ResponsiveContainer
-} from 'recharts';
 import './style.css';
 
 const API = `${import.meta.env.VITE_API_URL || 'http://localhost:8000'}/api`;
+const Forecasting = lazy(() => import('./Forecasting.jsx'));
 
 function App() {
   const [page, setPage] = useState('Overview');
   const [data, setData] = useState({});
+  const [dataLoaded, setDataLoaded] = useState(false);
+  const [loadingData, setLoadingData] = useState(true);
   const [batches, setBatches] = useState([]);
   const [facilities, setFacilities] = useState([]);
   const [meds, setMeds] = useState([]);
@@ -28,7 +27,10 @@ function App() {
   const [busy, setBusy] = useState(false);
   const [role, setRole] = useState('ADMIN');
   const [msg, setMsg] = useState('');
+  const [msgType, setMsgType] = useState('status');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const pageHeadingRef = useRef(null);
+  const previousPage = useRef(page);
 
   const [transferForm, setTransferForm] = useState({
     batch_id: '',
@@ -40,16 +42,15 @@ function App() {
     notes: ''
   });
 
-  const headers = {
-    'Content-Type': 'application/json',
-    'X-Demo-User': 'demo-user',
-    'X-Demo-Role': role
-  };
-
-  async function req(path, opts = {}) {
+  const req = useCallback(async (path, opts = {}) => {
     const r = await fetch(API + path, {
       ...opts,
-      headers: { ...headers, ...opts.headers }
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Demo-User': 'demo-user',
+        'X-Demo-Role': role,
+        ...opts.headers
+      }
     });
 
     const j = await r.json();
@@ -59,9 +60,15 @@ function App() {
     }
 
     return j;
+  }, [role]);
+
+  function notify(message, type = 'status') {
+    setMsgType(type);
+    setMsg(message);
   }
 
   async function load() {
+    setLoadingData(true);
     try {
       const [d, b, f, m, t, a] = await Promise.all(
         [
@@ -80,14 +87,25 @@ function App() {
       setMeds(m);
       setTransfers(t);
       setAlerts(a);
+      setDataLoaded(true);
     } catch (e) {
-      setMsg(
+      notify(
         'Backend unavailable: ' +
         e.message +
-        ' — start FastAPI on port 8000.'
+        ' — start FastAPI on port 8000.',
+        'error'
       );
+    } finally {
+      setLoadingData(false);
     }
   }
+
+  useEffect(() => {
+    if (previousPage.current !== page) {
+      previousPage.current = page;
+      pageHeadingRef.current?.focus();
+    }
+  }, [page]);
 
   useEffect(() => {
     load();
@@ -98,9 +116,10 @@ function App() {
       setBusy(true);
       setMsg('');
       await fn();
+      notify('Action completed successfully.');
       await load();
     } catch (e) {
-      setMsg(e.message);
+      notify(e.message, 'error');
     } finally {
       setBusy(false);
     }
@@ -140,9 +159,9 @@ function App() {
       });
 
       await load();
-      setMsg('Transfer request created successfully!');
+      notify('Transfer request created successfully!');
     } catch (e) {
-      setMsg(e.message);
+      notify(e.message, 'error');
     } finally {
       setBusy(false);
     }
@@ -175,14 +194,23 @@ function App() {
   function navigateTo(n) {
     setPage(n);
     setMobileMenuOpen(false);
+    if (page === n) {
+      pageHeadingRef.current?.focus();
+    }
   }
+
+  const filteredBatches = batches.filter(b =>
+    (b.medicine + b.batch_number)
+      .toLowerCase()
+      .includes(query.toLowerCase())
+  );
 
   return (
     <div className="shell">
-      <a href="#main-content" className="sr-only">Skip to main content</a>
+      <a href="#main-content" className="skip-link">Skip to main content</a>
       <aside className={mobileMenuOpen ? 'mobile-open' : ''}>
         <div className="brand">
-          <div className="logo">＋</div>
+          <div className="logo" aria-hidden="true">＋</div>
           <div>
             <b>MediSupply <i>AI</i></b>
             <small>Predict. Prevent. Redistribute.</small>
@@ -194,25 +222,27 @@ function App() {
             onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
             aria-label={mobileMenuOpen ? 'Close navigation' : 'Open navigation'}
             aria-expanded={mobileMenuOpen}
+            aria-controls="primary-navigation"
           >
             {mobileMenuOpen ? <X size={23} /> : <Menu size={23} />}
           </button>
         </div>
 
-        <div className="navlabel">WORKSPACE</div>
-
-        {menu.map(([n, I]) => (
-          <button
-            key={n}
-            type="button"
-            className={'nav ' + (page === n ? 'active' : '')}
-            onClick={() => navigateTo(n)}
-            aria-current={page === n ? 'page' : undefined}
-          >
-            <I size={17} aria-hidden="true" />
-            {n}
-          </button>
-        ))}
+        <nav id="primary-navigation" aria-label="Primary navigation">
+          <div className="navlabel">WORKSPACE</div>
+          {menu.map(([n, I]) => (
+            <button
+              key={n}
+              type="button"
+              className={'nav ' + (page === n ? 'active' : '')}
+              onClick={() => navigateTo(n)}
+              aria-current={page === n ? 'page' : undefined}
+            >
+              <I size={17} aria-hidden="true" />
+              {n}
+            </button>
+          ))}
+        </nav>
 
         <div className="sidebottom">
           <ShieldCheck size={17} aria-hidden="true" />
@@ -224,12 +254,13 @@ function App() {
         <header>
           <div>
             <small>HEALTHCARE SUPPLY INTELLIGENCE</small>
-            <h1>{page}</h1>
+            <h1 ref={pageHeadingRef} tabIndex="-1">{page}</h1>
           </div>
 
           <div className="headright">
+            <label className="sr-only" htmlFor="demo-role">Select demo user role</label>
             <select
-              aria-label="Select demo user role"
+              id="demo-role"
               value={role}
               onChange={e => setRole(e.target.value)}
             >
@@ -252,9 +283,20 @@ function App() {
         </header>
 
         {msg && (
-          <div className="notice" role="status" aria-live="polite">
+          <div
+            id="app-notice"
+            className={'notice ' + msgType}
+            role={msgType === 'error' ? 'alert' : 'status'}
+            aria-live={msgType === 'error' ? 'assertive' : 'polite'}
+            aria-atomic="true"
+          >
             {msg}
           </div>
+        )}
+        {loadingData && (
+          <p className="muted" role="status" aria-live="polite">
+            Loading application data…
+          </p>
         )}
 
         {page === 'Overview' && (
@@ -290,7 +332,7 @@ function App() {
 
             <div className="grid2">
               <section className="panel">
-                <h3>Inventory health</h3>
+                <h2 className="section-title">Inventory health</h2>
                 <div className="health">
                   <strong>{data.inventory_health ?? 0}%</strong>
                   <span>Based on batches not currently critical</span>
@@ -305,6 +347,7 @@ function App() {
                     100,
                     Math.max(0, Number(data.inventory_health) || 0)
                   )}
+                  aria-valuetext={`${Math.min(100, Math.max(0, Number(data.inventory_health) || 0))}% inventory health`}
                 >
                   <div
                     style={{
@@ -318,7 +361,7 @@ function App() {
               </section>
 
               <section className="panel">
-                <h3>Network snapshot</h3>
+                <h2 className="section-title">Network snapshot</h2>
                 <div className="network">
                   {facilities.map(f => (
                     <div className="facility" key={f.id}>
@@ -336,17 +379,25 @@ function App() {
         {page === 'Inventory' && (
           <section className="panel">
             <div className="panelhead">
-              <h3>Medicine batches</h3>
+              <h2 className="section-title">Medicine batches</h2>
+              <label className="sr-only" htmlFor="inventory-search">
+                Search medicines or batch numbers
+              </label>
               <input
                 type="search"
-                aria-label="Search medicines or batch numbers"
+                id="inventory-search"
                 placeholder="Search medicine or batch…"
                 value={query}
                 onChange={e => setQuery(e.target.value)}
               />
             </div>
 
-            <div className="tablewrap">
+            <div
+              className="tablewrap"
+              role="region"
+              aria-label="Inventory table; use arrow keys to scroll horizontally"
+              tabIndex={0}
+            >
               <table>
                 <caption className="sr-only">
                   Medicine inventory with facility, quantity, stock cover,
@@ -365,13 +416,7 @@ function App() {
                 </thead>
 
                 <tbody>
-                  {batches
-                    .filter(b =>
-                      (b.medicine + b.batch_number)
-                        .toLowerCase()
-                        .includes(query.toLowerCase())
-                    )
-                    .map(b => (
+                  {filteredBatches.map(b => (
                       <tr key={b.id}>
                         <td>
                           <b>{b.medicine}</b>
@@ -389,15 +434,33 @@ function App() {
                         <td>
                           {b.status}
                           <small>
-                            <a href={API + '/batches/' + b.id + '/qr'} target="_blank" rel="noreferrer">QR</a>
+                            <a
+                              href={API + '/batches/' + b.id + '/qr'}
+                              target="_blank"
+                              rel="noreferrer"
+                              aria-label={`QR code for batch ${b.batch_number} (opens in a new tab)`}
+                            >QR</a>
                             {' · '}
-                            <a href={API + '/batches/' + b.id + '/barcode'} target="_blank" rel="noreferrer">Barcode</a>
+                            <a
+                              href={API + '/batches/' + b.id + '/barcode'}
+                              target="_blank"
+                              rel="noreferrer"
+                              aria-label={`Barcode for batch ${b.batch_number} (opens in a new tab)`}
+                            >Barcode</a>
                             {' · '}
-                            <a href={API + '/scan/' + encodeURIComponent(b.batch_number)} target="_blank" rel="noreferrer">Manual lookup</a>
+                            <a
+                              href={API + '/scan/' + encodeURIComponent(b.batch_number)}
+                              target="_blank"
+                              rel="noreferrer"
+                              aria-label={`Manual lookup for batch ${b.batch_number} (opens in a new tab)`}
+                            >Manual lookup</a>
                           </small>
                         </td>
                       </tr>
                     ))}
+                  {dataLoaded && filteredBatches.length === 0 && (
+                      <tr><td colSpan="7">No medicine batches match this search.</td></tr>
+                  )}
                 </tbody>
               </table>
             </div>
@@ -413,7 +476,7 @@ function App() {
 
         {page === 'Redistribution' && (
           <section className="panel">
-            <h3>Suggested donor → recipient matches</h3>
+            <h2 className="section-title">Suggested donor → recipient matches</h2>
             <p className="muted">
               Suggestions are calculated from donor surplus after
               safety stock and transit consumption, and recipient
@@ -426,16 +489,17 @@ function App() {
         {/* TRANSFERS PAGE */}
         {page === 'Transfers' && (
           <section className="panel">
-            <h3>Create a new transfer</h3>
+            <h2 className="section-title">Create a new transfer</h2>
 
             <p className="muted">
               Submit a transfer request. The backend validates donor
               surplus, recipient need and expiry safety.
             </p>
 
+            <p className="muted">Fields marked * are required.</p>
             <form className="transferform" onSubmit={createTransfer}>
               <label>
-                Select batch
+                Select batch <span aria-hidden="true">*</span>
                 <select
                   required
                   value={transferForm.batch_id}
@@ -465,7 +529,7 @@ function App() {
               </label>
 
               <label>
-                Donor facility
+                Donor facility <span aria-hidden="true">*</span>
                 <select
                   required
                   value={transferForm.donor_id}
@@ -486,7 +550,7 @@ function App() {
               </label>
 
               <label>
-                Recipient facility
+                Recipient facility <span aria-hidden="true">*</span>
                 <select
                   required
                   value={transferForm.recipient_id}
@@ -507,7 +571,7 @@ function App() {
               </label>
 
               <label>
-                Transfer quantity
+                Transfer quantity <span aria-hidden="true">*</span>
                 <input
                   type="number"
                   min="1"
@@ -524,7 +588,7 @@ function App() {
               </label>
 
               <label>
-                Transport days
+                Transport days <span aria-hidden="true">*</span>
                 <input
                   type="number"
                   min="0"
@@ -540,7 +604,7 @@ function App() {
               </label>
 
               <label>
-                Expiry buffer days
+                Expiry buffer days <span aria-hidden="true">*</span>
                 <input
                   type="number"
                   min="0"
@@ -579,13 +643,13 @@ function App() {
               </button>
             </form>
 
-            <h3>Transfer lifecycle</h3>
+            <h2 className="section-title">Transfer lifecycle</h2>
             <p className="muted">
               Pending → Approved → Dispatched → In Transit → Delivered.
               Approval deducts donor inventory once.
             </p>
 
-            {transfers.length === 0 && (
+            {dataLoaded && transfers.length === 0 && (
               <p className="muted">No transfers created yet.</p>
             )}
 
@@ -612,6 +676,7 @@ function App() {
                       type="button"
                       className="smallbtn"
                       disabled={busy}
+                      aria-label={`${a.toLowerCase()} transfer ${t.id}`}
                       onClick={() =>
                         action(() =>
                           req('/transfers/' + t.id + '/action', {
@@ -634,12 +699,17 @@ function App() {
         )}
 
         {page === 'Forecasting' && (
-          <Forecasting req={req} facilities={facilities} />
+          <Suspense fallback={<div className="panel" role="status">Loading forecast…</div>}>
+            <Forecasting req={req} facilities={facilities} />
+          </Suspense>
         )}
 
         {page === 'Alerts' && (
           <section className="panel">
-            <h3>Smart alert center</h3>
+            <h2 className="section-title">Smart alert center</h2>
+            {dataLoaded && alerts.length === 0 && (
+              <p className="muted">No alerts are available.</p>
+            )}
             {alerts.map(a => (
               <div className="alertrow" key={a.id}>
                 <div>
@@ -658,6 +728,7 @@ function App() {
                       type="button"
                       className="smallbtn"
                       disabled={busy}
+                      aria-label={`${s.toLowerCase()} alert ${a.kind} ${a.id}`}
                       onClick={() =>
                         action(() =>
                           req('/alerts/' + a.id + '/state', {
@@ -677,14 +748,14 @@ function App() {
         )}
 
         {page === 'Cold Chain' && (
-          <ColdChain batches={batches} action={action} req={req} />
+          <ColdChain batches={batches} dataLoaded={dataLoaded} action={action} req={req} />
         )}
 
         {page === 'Simulator' && <Simulator req={req} />}
 
         {page === 'Assistant' && (
           <section className="panel assistant">
-            <h3><Brain aria-hidden="true" /> Supply decision assistant</h3>
+            <h2 className="section-title"><Brain aria-hidden="true" /> Supply decision assistant</h2>
             <p className="muted">
               Answers are grounded in current application data.
               The deterministic fallback is active; Gemini integration
@@ -692,10 +763,11 @@ function App() {
             </p>
 
             <label htmlFor="assistant-question">
-              Ask a question about medicine supply
+              Ask a question about medicine supply (required)
             </label>
             <textarea
               id="assistant-question"
+              required
               value={question}
               onChange={e => setQuestion(e.target.value)}
             />
@@ -726,18 +798,18 @@ function App() {
 
         {page === 'Reports' && (
           <section className="panel">
-            <h3>Download PDF reports</h3>
+            <h2 className="section-title">Download PDF reports</h2>
             <div className="reportgrid">
               {[
                 'inventory', 'stockouts', 'expiry',
                 'procurement', 'transfers', 'alerts', 'audit'
               ].map(x => (
-                <a
+                <button
                   key={x}
-                  href={`#report-${x}`}
+                  type="button"
+                  className="report-card"
                   aria-label={`Download ${x} PDF report`}
-                  onClick={async e => {
-                    e.preventDefault();
+                  onClick={async () => {
                     try {
                       setMsg('');
                       const res = await fetch(API + '/reports/' + x, {
@@ -759,15 +831,16 @@ function App() {
                       a.click();
                       a.remove();
                       setTimeout(() => URL.revokeObjectURL(url), 1000);
+                      notify(`${x[0].toUpperCase() + x.slice(1)} PDF download started.`);
                     } catch (err) {
-                      setMsg(err.message || 'Failed to download report');
+                      notify(err.message || 'Failed to download report', 'error');
                     }
                   }}
                 >
                   <Download size={18} aria-hidden="true" />
                   <b>{x[0].toUpperCase() + x.slice(1)}</b>
                   <small>Generate PDF</small>
-                </a>
+                </button>
               ))}
             </div>
           </section>
@@ -789,9 +862,12 @@ function Intelligence({ req, onlyRedistribution = false }) {
   const [smartRedist, setSmartRedist] = useState([]);
   const [smartProc, setSmartProc] = useState([]);
   const [statusMsg, setStatusMsg] = useState('');
+  const [statusType, setStatusType] = useState('status');
+  const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState(null);
 
   async function loadAll() {
+    setLoading(true);
     try {
       const [intel, redist, proc] = await Promise.all([
         req('/intelligence'),
@@ -802,7 +878,10 @@ function Intelligence({ req, onlyRedistribution = false }) {
       setSmartRedist(redist || []);
       setSmartProc(proc || []);
     } catch (e) {
+      setStatusType('error');
       setStatusMsg(e.message || 'Failed to load intelligence');
+    } finally {
+      setLoading(false);
     }
   }
 
@@ -826,20 +905,39 @@ function Intelligence({ req, onlyRedistribution = false }) {
         })
       });
       setStatusMsg(`Transfer created: ${item.suggested_quantity} units of ${item.medicine_name} (${item.donor_name} -> ${item.recipient_name})`);
+      setStatusType('status');
       await loadAll();
     } catch (e) {
+      setStatusType('error');
       setStatusMsg(e.message || 'Transfer creation failed');
     } finally {
       setBusyId(null);
     }
   }
 
-  if (!d) return <div className="panel" role="status">Loading intelligence…</div>;
+  if (!d && loading) return <div className="panel" role="status">Loading intelligence…</div>;
+  if (!d) {
+    return (
+      <div className="panel">
+        <p role="alert">{statusMsg || 'Unable to load intelligence.'}</p>
+        <button type="button" className="outline" disabled={loading} onClick={() => {
+          setStatusMsg('');
+          loadAll();
+        }}>
+          Retry loading intelligence
+        </button>
+      </div>
+    );
+  }
 
   return (
     <div className="grid2">
       {statusMsg && (
-        <div className="panel fullwidth" role="status" aria-live="polite">
+        <div
+          className="panel fullwidth"
+          role={statusType === 'error' ? 'alert' : 'status'}
+          aria-live={statusType === 'error' ? 'assertive' : 'polite'}
+        >
           <p>{statusMsg}</p>
         </div>
       )}
@@ -847,7 +945,10 @@ function Intelligence({ req, onlyRedistribution = false }) {
       {!onlyRedistribution && (
         <>
           <section className="panel">
-            <h3>Stockout risks</h3>
+            <h2 className="section-title">Stockout risks</h2>
+            {d.stockout_risks.length === 0 && (
+              <p className="muted">No stockout risks identified.</p>
+            )}
             {d.stockout_risks.map((b, i) => (
               <p className="line" key={b.id || i}>
                 <b>{b.medicine}</b> · {b.facility} ·
@@ -861,7 +962,10 @@ function Intelligence({ req, onlyRedistribution = false }) {
           </section>
 
           <section className="panel">
-            <h3>Expiry intelligence</h3>
+            <h2 className="section-title">Expiry intelligence</h2>
+            {d.expiry_risks.length === 0 && (
+              <p className="muted">No expiry risks identified.</p>
+            )}
             {d.expiry_risks.map((b, i) => (
               <p className="line" key={b.id || i}>
                 <b>{b.medicine}</b> · {b.facility} ·
@@ -873,7 +977,7 @@ function Intelligence({ req, onlyRedistribution = false }) {
       )}
 
       <section className="panel">
-        <h3>Smart redistribution planner ({smartRedist.length})</h3>
+        <h2 className="section-title">Smart redistribution planner ({smartRedist.length})</h2>
         {smartRedist.length === 0 && (
           <p className="muted">No safe redistribution opportunities available.</p>
         )}
@@ -903,7 +1007,7 @@ function Intelligence({ req, onlyRedistribution = false }) {
 
       {!onlyRedistribution && (
         <section className="panel">
-          <h3>Smart procurement prioritization ({smartProc.length})</h3>
+          <h2 className="section-title">Smart procurement prioritization ({smartProc.length})</h2>
           {smartProc.length === 0 && (
             <p className="muted">All inventory levels are above reorder targets.</p>
           )}
@@ -923,124 +1027,7 @@ function Intelligence({ req, onlyRedistribution = false }) {
   );
 }
 
-function Forecasting({ req, facilities }) {
-  const [facilityId, setFacilityId] = useState('');
-  const [rows, setRows] = useState(null);
-  const [err, setErr] = useState('');
-
-  useEffect(() => {
-    const q = facilityId ? `?facility_id=${facilityId}` : '';
-    req('/forecast' + q)
-      .then(setRows)
-      .catch(e => setErr(e.message || 'Failed to load forecast'));
-  }, [facilityId]);
-
-  if (err) return <div className="panel" role="alert"><p>{err}</p></div>;
-  if (!rows) return <div className="panel" role="status">Loading inventory forecast…</div>;
-
-  const criticalCount = rows.filter(r => r.critical).length;
-  const chartData = rows.slice(0, 8).map(r => ({
-    name: r.medicine_name.length > 14 ? r.medicine_name.slice(0, 14) + '…' : r.medicine_name,
-    Current: r.current_quantity,
-    '7d': r.projected_7d,
-    '14d': r.projected_14d,
-    '30d': r.projected_30d
-  }));
-
-  return (
-    <div className="stack">
-      <section className="panel">
-        <div className="forecast-head">
-          <div>
-            <h3>Deterministic Inventory Forecasting (7 / 14 / 30 Days)</h3>
-            <p className="muted">
-              Estimates based on current quantity and daily consumption. Does not modify stored inventory. Non-clinical operational estimate.
-            </p>
-          </div>
-          <label>
-            Facility filter{' '}
-            <select value={facilityId} onChange={e => setFacilityId(e.target.value)}>
-              <option value="">All facilities</option>
-              {facilities.map(f => (
-                <option key={f.id} value={f.id}>{f.name}</option>
-              ))}
-            </select>
-          </label>
-        </div>
-        <p style={{ marginTop: '8px' }}>
-          <b>{rows.length}</b> active batches · <span className="tag red">{criticalCount} critical</span>
-        </p>
-      </section>
-
-      <section className="panel">
-        <h3>Top at-risk projected stock levels</h3>
-        <div
-          className="chart-container"
-          role="img"
-          aria-label="Bar chart comparing current inventory with projected inventory after 7, 14 and 30 days for the top eight medicines"
-        >
-          <ResponsiveContainer>
-            <BarChart data={chartData}>
-              <XAxis dataKey="name" />
-              <YAxis />
-              <Tooltip />
-              <Bar dataKey="Current" fill="#2563eb" />
-              <Bar dataKey="7d" fill="#0ea5e9" />
-              <Bar dataKey="14d" fill="#f59e0b" />
-              <Bar dataKey="30d" fill="#ef4444" />
-            </BarChart>
-          </ResponsiveContainer>
-        </div>
-      </section>
-
-      <section className="panel">
-        <h3>Stockout timeline &amp; projections</h3>
-        <div className="tablewrap">
-          <table>
-            <caption className="sr-only">
-              Inventory forecast showing current stock, projected quantities,
-              estimated stockout date and status for each medicine batch
-            </caption>
-            <thead>
-              <tr>
-                <th scope="col">Medicine</th>
-                <th scope="col">Facility</th>
-                <th scope="col">Current</th>
-                <th scope="col">Daily Use</th>
-                <th scope="col">7d Est.</th>
-                <th scope="col">14d Est.</th>
-                <th scope="col">30d Est.</th>
-                <th scope="col">Est. Stockout</th>
-                <th scope="col">Status</th>
-              </tr>
-            </thead>
-            <tbody>
-              {rows.slice(0, 40).map(r => (
-                <tr key={r.batch_id}>
-                  <td><b>{r.medicine_name}</b></td>
-                  <td>{r.facility_name}</td>
-                  <td>{r.current_quantity}</td>
-                  <td>{r.daily_consumption}</td>
-                  <td>{r.projected_7d}</td>
-                  <td>{r.projected_14d}</td>
-                  <td>{r.projected_30d}</td>
-                  <td>{r.stockout_date || 'N/A'}</td>
-                  <td>
-                    <span className={'tag ' + (r.critical ? 'red' : 'green')}>
-                      {r.critical ? 'CRITICAL' : 'STABLE'}
-                    </span>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </section>
-    </div>
-  );
-}
-
-function ColdChain({ batches, action, req }) {
+function ColdChain({ batches, dataLoaded, action, req }) {
   const [id, setId] = useState('');
   const [temp, setTemp] = useState('');
   const [note, setNote] = useState('');
@@ -1049,18 +1036,22 @@ function ColdChain({ batches, action, req }) {
 
   return (
     <section className="panel">
-      <h3>
+      <h2 className="section-title">
         Cold-chain monitor
         <span className="tag gold">SIMULATED READINGS</span>
-      </h3>
+      </h2>
 
       <p className="muted">
         Illustrative values only. No physical IoT sensors are connected.
       </p>
 
-      <label htmlFor="cold-chain-batch">Temperature-sensitive batch</label>
+      <p className="muted">Fields marked * are required.</p>
+      <label htmlFor="cold-chain-batch">
+        Temperature-sensitive batch <span aria-hidden="true">*</span>
+      </label>
       <select
         id="cold-chain-batch"
+        required
         value={id}
         onChange={e => setId(e.target.value)}
       >
@@ -1072,11 +1063,14 @@ function ColdChain({ batches, action, req }) {
         ))}
       </select>
 
-      <label htmlFor="cold-chain-temperature">Temperature in degrees Celsius</label>
+      <label htmlFor="cold-chain-temperature">
+        Temperature in degrees Celsius <span aria-hidden="true">*</span>
+      </label>
       <input
         id="cold-chain-temperature"
         type="number"
         step="any"
+        required
         placeholder="Temperature °C"
         value={temp}
         onChange={e => setTemp(e.target.value)}
@@ -1101,18 +1095,25 @@ function ColdChain({ batches, action, req }) {
         Record simulated reading
       </button>
 
-      <h4>Held batches</h4>
+      <h2 className="section-title subsection-title">Held batches</h2>
 
+      {dataLoaded && cold.length === 0 && (
+        <p className="muted">No temperature-sensitive batches are available.</p>
+      )}
+      {dataLoaded && cold.length > 0 && !cold.some(b => b.status === 'HOLD') && (
+        <p className="muted">No batches are currently on hold.</p>
+      )}
       {cold.filter(b => b.status === 'HOLD').map(b => (
         <div className="transfer" key={b.id}>
           <b>{b.batch_number} · HOLD</b>
 
           <label htmlFor={`inspection-note-${b.id}`}>
-            Inspection note for batch {b.batch_number}
+            Inspection note for batch {b.batch_number} <span aria-hidden="true">*</span>
           </label>
           <input
             id={`inspection-note-${b.id}`}
             type="text"
+            required
             placeholder="Inspection note"
             value={note}
             onChange={e => setNote(e.target.value)}
@@ -1121,6 +1122,7 @@ function ColdChain({ batches, action, req }) {
           <button
             type="button"
             disabled={!note.trim()}
+            aria-label={`Release batch ${b.batch_number} after inspection`}
             onClick={() =>
               action(() =>
                 req('/batches/' + b.id + '/release', {
@@ -1143,6 +1145,7 @@ function Simulator({ req }) {
   const [delay, setDelay] = useState(0);
   const [cut, setCut] = useState(0);
   const [out, setOut] = useState([]);
+  const [hasRun, setHasRun] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
@@ -1161,6 +1164,7 @@ function Simulator({ req }) {
       });
 
       setOut(result.results || []);
+      setHasRun(true);
     } catch (e) {
       setError(e.message || 'Simulation failed');
     } finally {
@@ -1169,8 +1173,8 @@ function Simulator({ req }) {
   }
 
   return (
-    <section className="panel">
-      <h3>What-if scenario simulator</h3>
+    <section className="panel" aria-busy={busy}>
+      <h2 className="section-title">What-if scenario simulator</h2>
       <p className="muted">
         All results are projections. Stored inventory is never changed.
       </p>
@@ -1222,6 +1226,14 @@ function Simulator({ req }) {
 
       {error && <p role="alert">{error}</p>}
 
+      {hasRun && !error && (
+        <p className="muted" role="status" aria-live="polite" aria-atomic="true">
+          Simulation completed: {out.length} projected result{out.length === 1 ? '' : 's'}.
+        </p>
+      )}
+      {hasRun && !error && out.length === 0 && (
+        <p className="muted">No projected results are available for this scenario.</p>
+      )}
       {out.slice(0, 40).map((x, i) => (
         <p className="line" key={i}>
           {x.medicine} · {x.facility}: {x.projected_days}
@@ -1235,21 +1247,24 @@ function Simulator({ req }) {
 function Audit({ req }) {
   const [rows, setRows] = useState([]);
   const [error, setError] = useState('');
+  const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     req('/audit')
       .then(setRows)
-      .catch(e => setError(e.message || 'Failed to load audit trail'));
+      .catch(e => setError(e.message || 'Failed to load audit trail'))
+      .finally(() => setLoading(false));
   }, []);
 
   return (
     <section className="panel">
-      <h3>Inventory & action audit</h3>
+      <h2 className="section-title">Inventory & action audit</h2>
 
       {error && <p role="alert">{error}</p>}
 
-      {!error && rows.length === 0 && (
-        <p className="muted" role="status">No audit events available.</p>
+      {loading && <p className="muted" role="status">Loading audit events…</p>}
+      {!error && !loading && rows.length === 0 && (
+        <p className="muted">No audit events available.</p>
       )}
 
       {rows.map(x => (
