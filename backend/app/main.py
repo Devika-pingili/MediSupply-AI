@@ -2,6 +2,7 @@
 from datetime import date, timedelta, datetime
 import io
 import os
+import math
 
 from fastapi import FastAPI, Depends, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -1101,6 +1102,12 @@ def temperature(
     try:
         batch_id = int(p["batch_id"])
         temp = float(p["temperature"])
+
+        if not math.isfinite(temp):
+            raise HTTPException(
+                400,
+                "Temperature must be a finite number"
+            )
 
         b = db.get(models.Batch, batch_id)
 

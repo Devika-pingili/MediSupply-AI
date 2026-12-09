@@ -7,7 +7,7 @@ from sqlalchemy.orm import sessionmaker
 from app.database import Base
 from app import models
 from app.logic import inventory_forecast, smart_procurement_plan, smart_redistribution_plan
-from app.main import create_transfer
+from app.main import create_transfer, temperature
 
 
 @pytest.fixture()
@@ -153,3 +153,17 @@ def test_procurement_deduplication_and_expiry(db):
     assert len(f2_items) == 1
     assert f2_items[0]["current_quantity"] == 5
     assert "excluded 500 expired" in f2_items[0]["reason"].lower()
+
+
+@pytest.mark.parametrize("invalid_temp", ["nan", "inf", "-inf"])
+def test_temperature_rejects_non_finite_values(db, invalid_temp):
+    actor = {"username": "tester", "role": "ADMIN"}
+
+    with pytest.raises(HTTPException) as exc:
+        temperature(
+            {"batch_id": 1, "temperature": invalid_temp},
+            db=db,
+            actor=actor,
+        )
+
+    assert exc.value.status_code == 400
