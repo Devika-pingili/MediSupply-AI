@@ -3,6 +3,7 @@ import pytest
 from fastapi import HTTPException
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
 
 from app.database import Base
 from app import models
@@ -12,7 +13,7 @@ from app.main import create_transfer, temperature
 
 @pytest.fixture()
 def db():
-    engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+    engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool)
     Base.metadata.create_all(bind=engine)
     Session = sessionmaker(bind=engine)
     session = Session()
@@ -153,6 +154,71 @@ def test_procurement_deduplication_and_expiry(db):
     assert len(f2_items) == 1
     assert f2_items[0]["current_quantity"] == 5
     assert "excluded 500 expired" in f2_items[0]["reason"].lower()
+
+
+def test_role_authorization_and_negative_bounds(db):
+    from app.security import require
+    # Unauthorized role blocked
+    with pytest.raises(HTTPException) as exc:
+        require({"username": "viewer", "role": "PROCUREMENT_OFFICER"}, "ADMIN", "FACILITY_MANAGER")
+    assert exc.value.status_code == 403
+
+    # Negative transport_days rejected
+    actor = {"username": "tester", "role": "ADMIN"}
+    with pytest.raises(HTTPException) as exc:
+        create_transfer({"batch_id": 1, "recipient_id": 2, "quantity": 10, "transport_days": -1}, db=db, actor=actor)
+    assert exc.value.status_code == 400
+
+
+def test_security_actor_audit_and_reports(db):
+    from fastapi.testclient import TestClient
+    from app.database import get_db
+    from app.main import app
+
+    app.dependency_overrides[get_db] = lambda: db
+    try:
+        client = TestClient(app)
+
+        # Missing identity headers default to INVENTORY_OFFICER, not ADMIN (blocked from /api/audit)
+        assert client.get("/api/audit").status_code == 403
+
+        # Invalid role rejected
+        assert client.get("/api/audit", headers={"X-Demo-User": "alice", "X-Demo-Role": "SUPERUSER"}).status_code == 403
+
+        # Empty / whitespace username rejected
+        assert client.get("/api/audit", headers={"X-Demo-User": "   ", "X-Demo-Role": "ADMIN"}).status_code == 400
+
+        # Non-admin cannot access audit logs
+        assert client.get("/api/audit", headers={"X-Demo-User": "u1", "X-Demo-Role": "FACILITY_MANAGER"}).status_code == 403
+
+        # Admin can access audit logs
+        assert client.get("/api/audit", headers={"X-Demo-User": "adm", "X-Demo-Role": "ADMIN"}).status_code == 200
+
+        # Non-admin cannot download audit PDF
+        assert client.get("/api/reports/audit", headers={"X-Demo-User": "u1", "X-Demo-Role": "INVENTORY_OFFICER"}).status_code == 403
+
+        # Authorized user can download ordinary operational report
+        r_inv = client.get("/api/reports/inventory", headers={"X-Demo-User": "u1", "X-Demo-Role": "INVENTORY_OFFICER"})
+        assert r_inv.status_code == 200
+        assert r_inv.headers["content-type"] == "application/pdf"
+
+        # Unknown report kind returns 404
+        assert client.get("/api/reports/unknown_kind", headers={"X-Demo-User": "adm", "X-Demo-Role": "ADMIN"}).status_code == 404
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_empty_database_edge_cases():
+    engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(bind=engine)
+    Session = sessionmaker(bind=engine)
+    empty_db = Session()
+    try:
+        assert inventory_forecast(empty_db) == []
+        assert smart_redistribution_plan(empty_db) == []
+        assert smart_procurement_plan(empty_db) == []
+    finally:
+        empty_db.close()
 
 
 @pytest.mark.parametrize("invalid_temp", ["nan", "inf", "-inf"])

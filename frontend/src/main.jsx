@@ -179,6 +179,7 @@ function App() {
 
   return (
     <div className="shell">
+      <a href="#main-content" className="sr-only">Skip to main content</a>
       <aside className={mobileMenuOpen ? 'mobile-open' : ''}>
         <div className="brand">
           <div className="logo">＋</div>
@@ -219,7 +220,7 @@ function App() {
         </div>
       </aside>
 
-      <main>
+      <main id="main-content" tabIndex="-1">
         <header>
           <div>
             <small>HEALTHCARE SUPPLY INTELLIGENCE</small>
@@ -733,10 +734,35 @@ function App() {
               ].map(x => (
                 <a
                   key={x}
-                  href={API + '/reports/' + x}
-                  target="_blank"
-                  rel="noreferrer"
+                  href={`#report-${x}`}
                   aria-label={`Download ${x} PDF report`}
+                  onClick={async e => {
+                    e.preventDefault();
+                    try {
+                      setMsg('');
+                      const res = await fetch(API + '/reports/' + x, {
+                        headers: {
+                          'X-Demo-User': 'demo-user',
+                          'X-Demo-Role': role
+                        }
+                      });
+                      if (!res.ok) {
+                        const err = await res.json().catch(() => ({}));
+                        throw new Error(err.detail || `Failed to download ${x} report (${res.status})`);
+                      }
+                      const blob = await res.blob();
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement('a');
+                      a.href = url;
+                      a.download = `medisupply-${x}-report.pdf`;
+                      document.body.appendChild(a);
+                      a.click();
+                      a.remove();
+                      setTimeout(() => URL.revokeObjectURL(url), 1000);
+                    } catch (err) {
+                      setMsg(err.message || 'Failed to download report');
+                    }
+                  }}
                 >
                   <Download size={18} aria-hidden="true" />
                   <b>{x[0].toUpperCase() + x.slice(1)}</b>

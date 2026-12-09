@@ -7,7 +7,7 @@ import math
 from fastapi import FastAPI, Depends, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from .database import Base, engine, get_db
 from . import models
@@ -41,8 +41,8 @@ app.add_middleware(
         if origin.strip()
     ],
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"]
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "X-Demo-User", "X-Demo-Role"]
 )
 
 
@@ -498,8 +498,9 @@ def intelligence(db: Session = Depends(get_db)):
 
 @app.get("/api/redistribution/smart")
 def get_smart_redistribution(
-    transport_days: int = 2,
-    expiry_buffer_days: int = 7,
+    transport_days: int = Query(default=2, ge=0, le=90),
+    expiry_buffer_days: int = Query(default=7, ge=0, le=365),
+    limit: int = Query(default=100, ge=1, le=500),
     db: Session = Depends(get_db)
 ):
     from .logic import smart_redistribution_plan
@@ -507,22 +508,26 @@ def get_smart_redistribution(
         db,
         transit_days=transport_days,
         expiry_buffer_days=expiry_buffer_days
-    )
+    )[:limit]
 
 
 @app.get("/api/forecast")
 def get_inventory_forecast(
-    facility_id: int | None = None,
+    facility_id: int | None = Query(default=None, ge=1),
+    limit: int = Query(default=100, ge=1, le=500),
     db: Session = Depends(get_db)
 ):
     from .logic import inventory_forecast
-    return inventory_forecast(db, facility_id=facility_id)
+    return inventory_forecast(db, facility_id=facility_id)[:limit]
 
 
 @app.get("/api/procurement/smart")
-def get_smart_procurement(db: Session = Depends(get_db)):
+def get_smart_procurement(
+    limit: int = Query(default=100, ge=1, le=500),
+    db: Session = Depends(get_db)
+):
     from .logic import smart_procurement_plan
-    return smart_procurement_plan(db)
+    return smart_procurement_plan(db)[:limit]
 
 
 # --------------------------------------------------
@@ -1273,7 +1278,11 @@ def simulate(
 
         out = []
 
-        for b in db.query(models.Batch).all():
+        for b in (
+            db.query(models.Batch)
+            .options(joinedload(models.Batch.medicine), joinedload(models.Batch.facility))
+            .all()
+        ):
             qty = max(
                 0,
                 b.quantity * (1 - reduction)
@@ -1326,7 +1335,11 @@ def simulate(
 # --------------------------------------------------
 
 @app.get("/api/audit")
-def audit_logs(db: Session = Depends(get_db)):
+def audit_logs(
+    db: Session = Depends(get_db),
+    actor=Depends(current_actor)
+):
+    require(actor, "ADMIN")
     rows = (
         db.query(models.AuditLog)
         .order_by(models.AuditLog.created_at.desc())
@@ -1419,8 +1432,13 @@ def assistant(
 @app.get("/api/reports/{kind}")
 def report(
     kind: str,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    actor=Depends(current_actor)
 ):
+    if kind == "audit":
+        require(actor, "ADMIN")
+    else:
+        require(actor, "ADMIN", "FACILITY_MANAGER", "PROCUREMENT_OFFICER", "INVENTORY_OFFICER")
     from reportlab.lib.pagesizes import A4
     from reportlab.pdfgen import canvas
 
